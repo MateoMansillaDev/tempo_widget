@@ -1,0 +1,6 @@
+# Datos personales del widget (tareas, notas, posición)
+widget_datos.json
+
+# Python
+__pycache__/
+*.pyc
