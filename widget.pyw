@@ -5,6 +5,7 @@ Requiere: pip install customtkinter psutil pillow   (o ejecutar instalar.bat)
 import json
 import math
 import os
+import queue
 import threading
 import time
 import tkinter as tk
@@ -19,6 +20,10 @@ try:
     from PIL import Image, ImageDraw, ImageTk
 except ImportError:
     Image = None
+try:
+    import pystray
+except ImportError:
+    pystray = None
 try:
     import winsound
 except ImportError:
@@ -163,8 +168,11 @@ class Widget:
         self.ancho = self.datos.get("ancho", int(340 * self.escala))
         self.alto_panel = self.datos.get("alto_panel", int(300 * self.escala))
         self.abierta = None
+        self.cola = queue.Queue()            # mensajes del ícono de la bandeja
+        self.icono = None
+        self.encima = True
 
-        root.title("Widget")
+        root.title("Tempo")
         root.configure(fg_color=BG)
         root.overrideredirect(True)
         root.attributes("-topmost", True)
@@ -182,9 +190,10 @@ class Widget:
         self.crear_paginas()
         self.crear_agarre()
 
+        self.crear_icono_bandeja()
         self.actualizar_reloj()
         root.after(50, self.aplicar_tamano)
-        root.after(250, self.ocultar_de_barra)
+        root.after(250, self.iniciar_ventanas)
 
     # ---------- persistencia ----------
     def cargar(self):
@@ -199,34 +208,104 @@ class Widget:
             self.datos["tareas"] = self.tareas
         if hasattr(self, "notas"):
             self.datos["notas"] = self.notas.get("1.0", "end-1c")
-        self.datos.update(posicion=f"+{self.root.winfo_x()}+{self.root.winfo_y()}",
-                          ancho=self.ancho, alto_panel=self.alto_panel)
+        if self.root.winfo_viewable():
+            self.datos["posicion"] = f"+{self.root.winfo_x()}+{self.root.winfo_y()}"
+        for viejo in ("modo_mini", "modo_bandeja", "mini_x", "tamano", "mostrar_sistema"):
+            self.datos.pop(viejo, None)
+        self.datos.update(ancho=self.ancho, alto_panel=self.alto_panel)
         try:
             with open(DATOS, "w", encoding="utf-8") as fh:
                 json.dump(self.datos, fh, ensure_ascii=False, indent=2)
         except OSError:
             pass
 
+    def boton_cerrar(self):
+        """La ✕ esconde el widget en la flechita; si no hay ícono, lo cierra."""
+        if self.icono:
+            self.guardar()
+            self.root.withdraw()
+        else:
+            self.cerrar()
+
     def cerrar(self):
         self.guardar()
+        if self.icono:
+            self.icono.stop()
         self.root.destroy()
 
     # ---------- ventana ----------
-    def ocultar_de_barra(self):
-        """Saca el ícono de la barra de tareas de Windows."""
+    def ocultar_de_barra(self, ventana):
+        """Saca el ícono de la barra de tareas de Windows (ventana tipo herramienta)."""
         if os.name != "nt":
             return
         import ctypes
         GWL_EXSTYLE, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW = -20, 0x40000, 0x80
         user32 = ctypes.windll.user32
-        hwnd = user32.GetParent(self.root.winfo_id())
+        hwnd = user32.GetParent(ventana.winfo_id())
         estilo = user32.GetWindowLongW(hwnd, GWL_EXSTYLE)
         user32.SetWindowLongW(hwnd, GWL_EXSTYLE,
                               (estilo & ~WS_EX_APPWINDOW) | WS_EX_TOOLWINDOW)
-        encima = self.root.attributes("-topmost")
-        self.root.withdraw()
-        self.root.after(20, lambda: (self.root.deiconify(),
-                                     self.root.attributes("-topmost", encima)))
+
+    def iniciar_ventanas(self):
+        self.ocultar_de_barra(self.root)
+        self.root.withdraw()                 # Windows aplica el estilo al volver a mostrarla
+        self.root.after(30, lambda: (self.root.deiconify(),
+                                     self.root.attributes("-topmost", self.encima)))
+
+    # ---------- ícono en la bandeja del sistema (la flechita ^) ----------
+    def crear_icono_bandeja(self):
+        if not (pystray and Image):
+            return
+        S = 64
+        img = Image.new("RGBA", (S, S), (0, 0, 0, 0))
+        d = ImageDraw.Draw(img)
+        d.ellipse([2, 2, S - 2, S - 2], fill=ACENTO)
+        d.ellipse([10, 10, S - 10, S - 10], fill="#1d1d2b")
+        c = S / 2
+        d.line([c, c, c, 17], fill="white", width=5)          # aguja larga
+        d.line([c, c, c + 12, c + 6], fill="white", width=5)  # aguja corta
+        d.ellipse([c - 4, c - 4, c + 4, c + 4], fill="white")
+        avisar = lambda msg: (lambda icon, item: self.cola.put(msg))
+        menu = pystray.Menu(
+            pystray.MenuItem("Mostrar / ocultar", avisar("alternar"), default=True),
+            pystray.MenuItem("Salir", avisar("salir")))
+        try:
+            self.icono = pystray.Icon("tempo", img, "Tempo", menu)
+            self.icono.run_detached()
+        except Exception:
+            self.icono = None
+            return
+        self.revisar_cola()
+
+    def revisar_cola(self):
+        # pystray corre en otro hilo: sus clics llegan por esta cola
+        try:
+            while True:
+                msg = self.cola.get_nowait()
+                if msg == "alternar":
+                    self.alternar_visible()
+                elif msg == "salir":
+                    self.cerrar()
+                    return
+        except queue.Empty:
+            pass
+        self.root.after(150, self.revisar_cola)
+
+    def alternar_visible(self):
+        if self.root.winfo_viewable():
+            self.guardar()
+            self.root.withdraw()
+        else:
+            self.root.deiconify()
+            self.root.attributes("-topmost", self.encima)
+            self.root.lift()
+            self.root.focus_force()
+
+    def actualizar_icono(self):
+        if self.icono:
+            titulo = f"Tempo · {self._estado_corto}" if self._estado_corto else "Tempo"
+            if self.icono.title != titulo:
+                self.icono.title = titulo
 
     def aplicar_tamano(self):
         self.root.update_idletasks()
@@ -258,12 +337,12 @@ class Widget:
     def crear_barra(self):
         barra = marco(self.arriba)
         barra.pack(fill="x", pady=(6, 0))
-        asa = ctk.CTkLabel(barra, text="⠿ widget", text_color=GRIS, font=f(11),
+        asa = ctk.CTkLabel(barra, text="⠿ tempo", text_color=GRIS, font=f(11),
                            fg_color=CARD2, corner_radius=10, height=22, cursor="fleur")
         asa.pack(side="left")
         ctk.CTkButton(barra, text="✕", width=24, height=22, corner_radius=10,
                       fg_color=CARD2, hover_color="#e5484d", text_color=GRIS,
-                      font=f(11), command=self.cerrar).pack(side="right")
+                      font=f(11), command=self.boton_cerrar).pack(side="right")
         self.pin = ctk.CTkButton(barra, text="⬆", width=24, height=22, corner_radius=10,
                                  fg_color=CARD2, hover_color=HOVER, font=f(11),
                                  text_color=ACENTO, command=self.alternar_encima)
@@ -273,9 +352,9 @@ class Widget:
         asa.bind("<ButtonRelease-1>", lambda e: self.guardar())
 
     def alternar_encima(self):
-        encima = not self.root.attributes("-topmost")
-        self.root.attributes("-topmost", encima)
-        self.pin.configure(text_color=ACENTO if encima else GRIS)
+        self.encima = not self.encima
+        self.root.attributes("-topmost", self.encima)
+        self.pin.configure(text_color=ACENTO if self.encima else GRIS)
 
     def _inicio_arrastre(self, e):
         self._dx = e.x_root - self.root.winfo_x()
@@ -336,6 +415,8 @@ class Widget:
         if self.c_ini:
             partes.append(f"Crono {formato(self.crono_t())}")
         self.estado.configure(text="   ·   ".join(partes))
+        self._estado_corto = partes[0] if partes else ""
+        self.actualizar_icono()
         self.root.after(500, self.actualizar_reloj)
 
     # ---------- paneles ----------
@@ -351,7 +432,7 @@ class Widget:
             self.paginas[nombre] = p
 
     def ajustar_anillos(self, _evento=None):
-        for anillo, pagina, sobra in ((self.t_anillo, "Timer", 100),
+        for anillo, pagina, sobra in ((self.t_anillo, "Timer", 140),
                                       (self.p_anillo, "Pomodoro", 95)):
             p = self.paginas[pagina]
             w, h = p.winfo_width(), p.winfo_height()
@@ -368,11 +449,17 @@ class Widget:
             ctk.CTkButton(chips, text=f"{m}m", width=44, height=26, corner_radius=13,
                           fg_color=CARD2, hover_color=HOVER, font=f(11), text_color=TXT,
                           command=lambda m=m: self.timer_preset(m)).pack(side="left", padx=3)
-        self.t_entry = ctk.CTkEntry(chips, width=50, height=26, corner_radius=13,
-                                    placeholder_text="min", fg_color=CARD2,
-                                    border_width=0, justify="center")
+        manual = marco(p)
+        manual.pack(pady=(6, 0))
+        self.t_entry = ctk.CTkEntry(manual, width=170, height=30, corner_radius=15,
+                                    placeholder_text="Minutos (ej: 12 o 12:30)",
+                                    fg_color=CARD2, border_width=1, border_color=CARD2,
+                                    text_color=TXT, justify="center", font=f(12))
         self.t_entry.pack(side="left", padx=3)
         self.t_entry.bind("<Return>", lambda e: self.timer_desde_entry())
+        ctk.CTkButton(manual, text="Poner", width=60, height=30, corner_radius=15,
+                      fg_color=CARD2, hover_color=HOVER, text_color=TXT, font=f(12),
+                      command=self.timer_desde_entry).pack(side="left", padx=3)
         bots = marco(p)
         bots.pack(pady=(8, 0))
         self.t_btn = boton(bots, "Iniciar", self.timer_toggle, primario=True)
@@ -388,14 +475,27 @@ class Widget:
         self.timer_pintar()
 
     def timer_desde_entry(self):
+        """Acepta minutos ("12", "1,5"), "min:seg" ("12:30") u "h:min:seg" ("1:05:00")."""
+        texto = self.t_entry.get().strip().replace(",", ".")
         try:
-            m = float(self.t_entry.get().replace(",", "."))
+            partes = [float(x) for x in texto.split(":")]
+            if not 1 <= len(partes) <= 3 or any(x < 0 for x in partes):
+                raise ValueError
+            if len(partes) == 1:
+                segundos = partes[0] * 60
+            else:
+                segundos = 0
+                for x in partes:
+                    segundos = segundos * 60 + x
         except ValueError:
+            segundos = 0
+        if segundos <= 0:                       # inválido: borde rojo un momento
+            self.t_entry.configure(border_color="#e5484d")
+            self.root.after(900, lambda: self.t_entry.configure(border_color=CARD2))
             return
-        if m > 0:
-            self.timer_preset(m)
-            self.t_entry.delete(0, "end")
-            self.root.focus()
+        self.timer_preset(segundos / 60)
+        self.t_entry.delete(0, "end")
+        self.root.focus()
 
     def timer_toggle(self):
         if self.t_entry.get().strip():

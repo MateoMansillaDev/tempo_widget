@@ -4,7 +4,7 @@ cd /d "%~dp0"
 echo.
 echo  === Instalando lo necesario para el widget ===
 echo.
-python -m pip install --upgrade customtkinter psutil pillow
+python -m pip install --upgrade customtkinter psutil pillow pystray
 if errorlevel 1 (
   echo.
   echo  No se pudo instalar. Revisa que Python este instalado con "Add Python to PATH".
